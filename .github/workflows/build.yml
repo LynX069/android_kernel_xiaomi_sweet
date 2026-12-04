@@ -1,0 +1,40 @@
+name: Build kernel
+on: workflow_dispatch
+
+env:
+  DEFCONFIG: sweet_defconfig
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
+            libncurses-dev cpio lz4 python3 curl git
+
+      - name: Get compiler
+        run: git clone --depth=1 https://github.com/kdrag0n/proton-clang $HOME/clang
+
+      - name: Add ReSukiSU
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash
+
+      - name: Build
+        run: |
+          export PATH=$HOME/clang/bin:$PATH
+          make O=out ARCH=arm64 $DEFCONFIG
+          printf "CONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\n# CONFIG_KPROBES is not set\n" >> out/.config
+          make O=out ARCH=arm64 olddefconfig
+          make -j$(nproc) O=out ARCH=arm64 CC=clang LD=ld.lld \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-image
+          path: out/arch/arm64/boot/Image*
