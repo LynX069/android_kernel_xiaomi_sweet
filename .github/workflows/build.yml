@@ -16,21 +16,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
-            libncurses-dev cpio lz4 python3 curl git zip
+            libncurses-dev cpio lz4 python3 curl git zip \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
           sudo ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 /lib/x86_64-linux-gnu/libtinfo.so.5
           sudo ln -sf /lib/x86_64-linux-gnu/libncurses.so.6 /lib/x86_64-linux-gnu/libncurses.so.5
 
       - name: Get compiler
         run: git clone --depth=1 https://github.com/kdrag0n/proton-clang $HOME/clang
-
-      - name: Check compiler
-        run: |
-          export PATH=$HOME/clang/bin:$PATH
-          which clang
-          clang --version
-          ldd $(which clang) | grep "not found" || echo "no missing libs"
-          echo 'int main(){return 0;}' > t.c
-          clang --target=aarch64-linux-gnu -fstack-protector-strong -c t.c -o t.o && echo "COMPILER OK"
 
       - name: Add ReSukiSU
         run: |
@@ -39,16 +32,23 @@ jobs:
       - name: Configure
         run: |
           export PATH=$HOME/clang/bin:$PATH
-          make O=out ARCH=arm64 CC=clang $DEFCONFIG
+          make O=out ARCH=arm64 CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            $DEFCONFIG
           printf "CONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\n# CONFIG_KPROBES is not set\n" >> out/.config
-          make O=out ARCH=arm64 CC=clang olddefconfig
+          make O=out ARCH=arm64 CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            olddefconfig
 
       - name: Build
         run: |
           set -o pipefail
           export PATH=$HOME/clang/bin:$PATH
-          make -j$(nproc) O=out ARCH=arm64 \
-            CC=clang LD=ld.lld \
+          make -j$(nproc) O=out ARCH=arm64 CC=clang \
             CLANG_TRIPLE=aarch64-linux-gnu- \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
