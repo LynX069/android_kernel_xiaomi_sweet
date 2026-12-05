@@ -1,17 +1,20 @@
 name: Build kernel (ReSukiSU)
 
 on:
+  push:
+    branches:
+      - android-11.0
   workflow_dispatch:
     inputs:
       defconfig:
-        description: "Defconfig name, e.g. vendor/sweet_defconfig (leave 'auto' to detect)"
+        description: "Sweet defconfig to use"
         required: false
-        default: "auto"
+        default: "vendor/sweet_user_defconfig"
 
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
@@ -28,24 +31,47 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev zip cpio python3 lz4 xz-utils \
             git curl make binutils gcc g++ \
-            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
-      - name: Download clang toolchain
+      - name: Download matching Android Clang and prepare cross tools
         run: |
-          git clone --depth=1 https://github.com/kdrag0n/proton-clang "$HOME/clang"
+          set -euo pipefail
+          mkdir -p "$HOME/clang" "$HOME/aarch64-toolchain/bin" "$HOME/aarch64-toolchain/lib/gcc"
+          curl -fL --retry 3 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-11.0.0_r3/clang-r377782c.tar.gz" \
+            -o /tmp/clang-r377782c.tar.gz
+          tar -xzf /tmp/clang-r377782c.tar.gz -C "$HOME/clang"
+
+          # This 4.14 OEM tree uses Clang with an external AArch64 assembler.
+          # Put aarch64-linux-gnu tools under one prefix so Kbuild's
+          # --prefix/--gcc-toolchain detection resolves the correct binaries.
+          for tool in /usr/bin/aarch64-linux-gnu-*; do
+            [ -x "$tool" ] || continue
+            ln -sf "$tool" "$HOME/aarch64-toolchain/bin/${tool##*/}"
+          done
+          test -x "$HOME/aarch64-toolchain/bin/aarch64-linux-gnu-elfedit"
+          ln -sf "$HOME/aarch64-toolchain/bin/aarch64-linux-gnu-as" "$HOME/aarch64-toolchain/bin/as"
+          ln -sf "$HOME/aarch64-toolchain/bin/aarch64-linux-gnu-ld" "$HOME/aarch64-toolchain/bin/ld"
+          ln -s /usr/lib/gcc-cross/aarch64-linux-gnu "$HOME/aarch64-toolchain/lib/gcc/aarch64-linux-gnu"
+          ln -s /usr/aarch64-linux-gnu "$HOME/aarch64-toolchain/aarch64-linux-gnu"
+
           "$HOME/clang/bin/clang" --version | head -n1
+          "$HOME/aarch64-toolchain/bin/as" --version | head -n1
+          "$HOME/aarch64-toolchain/bin/aarch64-linux-gnu-gcc" --version | head -n1
 
       - name: Add ReSukiSU to the kernel source
         run: |
           curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash
 
-      - name: Check that manual hooks are present
+      - name: Apply and verify ReSukiSU manual hooks
         run: |
-          if grep -rIq "ksu_" fs/exec.c fs/open.c fs/read_write.c fs/stat.c 2>/dev/null; then
-            echo "Manual hooks found."
-          else
-            echo "::warning::No ReSukiSU hooks found in fs/*.c. The kernel will build, but root will NOT work until the manual hooks are added to the source."
-          fi
+          python3 .github/scripts/apply-resukisu-hooks.py
+          for symbol in ksu_handle_execveat ksu_handle_stat ksu_handle_newfstat_ret ksu_handle_fstat64_ret ksu_handle_faccessat ksu_handle_sys_reboot; do
+            grep -Rqs "$symbol" fs/exec.c fs/stat.c fs/open.c kernel/reboot.c || {
+              echo "::error::Required ReSukiSU hook missing: $symbol"
+              exit 1
+            }
+          done
 
       - name: Pick defconfig and enable ReSukiSU
         id: cfg
@@ -55,7 +81,10 @@ jobs:
           echo "Defconfigs with 'sweet' in the name:"
           find arch/arm64/configs -name '*sweet*' | sort
           if [ -z "$INPUT_DEFCONFIG" ] || [ "$INPUT_DEFCONFIG" = "auto" ]; then
-            F=$(find arch/arm64/configs -name 'sweet*defconfig' | sort | head -n1)
+            F=arch/arm64/configs/vendor/sweet_user_defconfig
+            if [ ! -f "$F" ]; then
+              F=$(find arch/arm64/configs -name 'sweet*defconfig' | sort | head -n1)
+            fi
             D=${F#arch/arm64/configs/}
           else
             D="$INPUT_DEFCONFIG"
@@ -67,7 +96,7 @@ jobs:
           echo "Using defconfig: $D"
           echo "defconfig=$D" >> "$GITHUB_OUTPUT"
           sed -i '/^CONFIG_LOCALVERSION=/d;/^CONFIG_KSU=/d;/^CONFIG_KSU_MANUAL_HOOK=/d' "arch/arm64/configs/$D"
-          printf '\n# ReSukiSU\nCONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\nCONFIG_LOCALVERSION="-ReSukiSU"\n' >> "arch/arm64/configs/$D"
+          printf '\n# ReSukiSU\nCONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\nCONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y\nCONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y\nCONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y\nCONFIG_KALLSYMS_ALL=y\nCONFIG_LOCALVERSION="-ReSukiSU"\n' >> "arch/arm64/configs/$D"
 
       - name: Build kernel
         env:
@@ -101,6 +130,7 @@ jobs:
           WRAP
           chmod +x "$HOME/wrap/clang"
 
+          export PATH="$HOME/aarch64-toolchain/bin:$HOME/clang/bin:$PATH"
           MAKE_ARGS=(
             O=out
             ARCH=arm64
@@ -118,6 +148,22 @@ jobs:
           )
 
           make "${MAKE_ARGS[@]}" "$DEFCONFIG" 2>&1 | tee build.log
+          scripts/config --file out/.config \
+            --enable KSU \
+            --enable KSU_MANUAL_HOOK \
+            --enable KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
+            --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK \
+            --enable KSU_MANUAL_HOOK_AUTO_INPUT_HOOK \
+            --enable KALLSYMS_ALL
+          make "${MAKE_ARGS[@]}" olddefconfig 2>&1 | tee -a build.log
+
+          for symbol in KSU KSU_MANUAL_HOOK KSU_MANUAL_HOOK_AUTO_SETUID_HOOK KSU_MANUAL_HOOK_AUTO_INITRC_HOOK KSU_MANUAL_HOOK_AUTO_INPUT_HOOK KALLSYMS_ALL; do
+            grep -q "^CONFIG_${symbol}=y$" out/.config || {
+              echo "::error::Required kernel option CONFIG_${symbol} is not enabled"
+              exit 1
+            }
+          done
+
           make -j"$(nproc --all)" "${MAKE_ARGS[@]}" 2>&1 | tee -a build.log
 
       - name: Show compiler errors (only if the build failed)
