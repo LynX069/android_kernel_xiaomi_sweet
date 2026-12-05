@@ -71,7 +71,7 @@ jobs:
 
           for tool in /usr/bin/aarch64-linux-gnu-*; do
             [ -x "$tool" ] || continue
-            ln -sf "$tool" "$HOME/aarch64-toolchain/bin/\${tool##*/}"
+            ln -sf "$tool" "$HOME/aarch64-toolchain/bin/${tool##*/}"
           done
           test -x "$HOME/aarch64-toolchain/bin/aarch64-linux-gnu-as"
           test -x "$HOME/aarch64-toolchain/bin/aarch64-linux-gnu-gcc"
@@ -101,10 +101,10 @@ jobs:
       - name: Select Sweet defconfig
         id: config
         env:
-          INPUT_DEFCONFIG: \${{ inputs.defconfig }}
+          INPUT_DEFCONFIG: ${{ inputs.defconfig }}
         run: |
           set -euo pipefail
-          DEFCONFIG="\${INPUT_DEFCONFIG:-vendor/sweet_user_defconfig}"
+          DEFCONFIG="${INPUT_DEFCONFIG:-vendor/sweet_user_defconfig}"
           if [ "$DEFCONFIG" = "auto" ]; then
             DEFCONFIG="vendor/sweet_user_defconfig"
           fi
@@ -119,7 +119,7 @@ jobs:
 
       - name: Configure kernel for KernelSU
         env:
-          DEFCONFIG: \${{ steps.config.outputs.defconfig }}
+          DEFCONFIG: ${{ steps.config.outputs.defconfig }}
         run: |
           set -euo pipefail
           export ARCH=arm64
@@ -138,8 +138,8 @@ jobs:
           make O=out ARCH=arm64 olddefconfig
 
           for symbol in KSU KPROBES HAVE_KPROBES KPROBE_EVENTS KALLSYMS KALLSYMS_ALL MODULES; do
-            grep -q "^CONFIG_\${symbol}=y$" out/.config || {
-              echo "::error::Required option CONFIG_\${symbol} was not retained by olddefconfig"
+            grep -q "^CONFIG_${symbol}=y$" out/.config || {
+              echo "::error::Required option CONFIG_${symbol} was not retained by olddefconfig"
               exit 1
             }
           done
@@ -172,7 +172,7 @@ jobs:
           )
 
           set -o pipefail
-          make -j"$(nproc --all)" "\${MAKE_ARGS[@]}" Image.gz-dtb 2>&1 | tee build.log
+          make -j"$(nproc --all)" "${MAKE_ARGS[@]}" Image.gz-dtb 2>&1 | tee build.log
 
           BOOT=out/arch/arm64/boot
           test -s "$BOOT/Image.gz-dtb" || {
