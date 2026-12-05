@@ -1,5 +1,5 @@
 
-name: Build kernel
+name: Diagnose Sweet Kernel Build
 
 on:
   workflow_dispatch:
@@ -7,6 +7,7 @@ on:
 env:
   DEFCONFIG: sweet_user_defconfig
   ARCH: arm64
+  CLANG_TRIPLE: aarch64-linux-gnu-
   CROSS_COMPILE: aarch64-linux-gnu-
   CROSS_COMPILE_ARM32: arm-linux-gnueabi-
 
@@ -25,21 +26,12 @@ jobs:
           sudo apt-get update
 
           sudo apt-get install -y \
-            bc \
-            bison \
-            flex \
-            libssl-dev \
-            libelf-dev \
+            bc bison flex \
+            libssl-dev libelf-dev \
             libncurses-dev \
-            cpio \
-            lz4 \
-            python3 \
-            curl \
-            git \
-            zip \
-            rsync \
-            clang-14 \
-            llvm-14 \
+            cpio lz4 python3 \
+            curl git zip rsync \
+            clang-14 llvm-14 \
             gcc-aarch64-linux-gnu \
             gcc-arm-linux-gnueabi \
             binutils-aarch64-linux-gnu \
@@ -48,77 +40,104 @@ jobs:
       - name: Verify compiler
         run: |
           clang-14 --version
-          aarch64-linux-gnu-gcc --version
+          aarch64-linux-gnu-as --version
           aarch64-linux-gnu-ld --version
 
-      - name: Add ReSukiSU
-        shell: bash
+      - name: Integrate ReSukiSU
         run: |
           set -euo pipefail
 
           curl -LSs \
-            "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" \
+            https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh \
             | bash
 
       - name: Configure kernel
-        shell: bash
         run: |
           set -euo pipefail
 
-          make O=out \
-            ARCH="$ARCH" \
+          make O=out ARCH=arm64 \
             CC=clang-14 \
-            CROSS_COMPILE="$CROSS_COMPILE" \
-            CROSS_COMPILE_ARM32="$CROSS_COMPILE_ARM32" \
-            "$DEFCONFIG"
+            CLANG_TRIPLE=$CLANG_TRIPLE \
+            CROSS_COMPILE=$CROSS_COMPILE \
+            CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
+            $DEFCONFIG
 
           scripts/config --file out/.config \
             --enable KSU \
             --enable KSU_MANUAL_HOOK \
             --disable KPROBES
 
-          make O=out \
-            ARCH="$ARCH" \
+          make O=out ARCH=arm64 \
             CC=clang-14 \
-            CROSS_COMPILE="$CROSS_COMPILE" \
-            CROSS_COMPILE_ARM32="$CROSS_COMPILE_ARM32" \
+            CLANG_TRIPLE=$CLANG_TRIPLE \
+            CROSS_COMPILE=$CROSS_COMPILE \
+            CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
             olddefconfig
 
-          echo "Checking ReSukiSU configuration..."
+          echo "Checking configuration..."
 
-          grep -E 'CONFIG_(KSU|KSU_MANUAL_HOOK|CC_STACKPROTECTOR_STRONG)' out/.config
+          grep -E \
+            'CONFIG_(KSU|KSU_MANUAL_HOOK|CC_STACKPROTECTOR_STRONG)=' \
+            out/.config
 
-          grep -q '^CONFIG_KSU=y$' out/.config
-          grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' out/.config
+          grep -q '^CONFIG_CC_STACKPROTECTOR_STRONG=y$' out/.config
 
-      - name: Build kernel
-        shell: bash
+      - name: Test stack protector independently
         run: |
           set -euo pipefail
 
-          make -j"$(nproc)" \
+          printf 'int f(int x) { char a[32]; a[0] = x; return a[0]; }\n' \
+            | clang-14 \
+              --target=aarch64-linux-gnu \
+              -fstack-protector-strong \
+              -Werror \
+              -c -x c \
+              -o /tmp/stack-test.o -
+
+          echo "Standalone stack protector test passed."
+
+      - name: Expose hidden compiler errors
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("scripts/Kbuild.include")
+          content = path.read_text()
+
+          old = 'if ($(1)) >/dev/null 2>&1;'
+          new = 'if ($(1));'
+
+          if old not in content:
+              raise SystemExit(
+                  "Could not locate the expected compiler-test command."
+              )
+
+          path.write_text(content.replace(old, new, 1))
+
+          print("Compiler diagnostic output is now visible.")
+          PY
+
+      - name: Diagnose kernel compilation
+        shell: bash
+        run: |
+          set -o pipefail
+
+          make -j1 V=1 \
             O=out \
-            ARCH="$ARCH" \
+            ARCH=arm64 \
             CC=clang-14 \
-            CROSS_COMPILE="$CROSS_COMPILE" \
-            CROSS_COMPILE_ARM32="$CROSS_COMPILE_ARM32" \
+            CLANG_TRIPLE=$CLANG_TRIPLE \
+            CROSS_COMPILE=$CROSS_COMPILE \
+            CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
             KCFLAGS="-Wno-error" \
             2>&1 | tee build.log
 
-      - name: Upload kernel
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: sweet-4.14.180-ReSukiSU
-          path: |
-            out/arch/arm64/boot/Image*
-            out/arch/arm64/boot/dts/**/*.dtb
-          if-no-files-found: error
-
-      - name: Upload build log
+      - name: Upload diagnostic log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sweet-build-log
+          name: sweet-compiler-diagnostics
           path: build.log
           if-no-files-found: warn
