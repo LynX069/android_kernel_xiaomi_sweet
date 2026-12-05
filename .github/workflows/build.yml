@@ -16,7 +16,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
-            libncurses-dev cpio lz4 python3 curl git
+            libncurses-dev cpio lz4 python3 curl git zip
 
       - name: Get compiler
         run: git clone --depth=1 https://github.com/kdrag0n/proton-clang $HOME/clang
@@ -25,16 +25,35 @@ jobs:
         run: |
           curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash
 
-      - name: Build
+      - name: Configure
         run: |
           export PATH=$HOME/clang/bin:$PATH
-          make O=out ARCH=arm64 $DEFCONFIG
+          make O=out ARCH=arm64 CC=clang $DEFCONFIG
           printf "CONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\n# CONFIG_KPROBES is not set\n" >> out/.config
-          make O=out ARCH=arm64 olddefconfig
-          make -j$(nproc) O=out ARCH=arm64 CC=clang LD=ld.lld \
-            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          make O=out ARCH=arm64 CC=clang olddefconfig
 
-      - uses: actions/upload-artifact@v4
+      - name: Build
+        run: |
+          set -o pipefail
+          export PATH=$HOME/clang/bin:$PATH
+          make -j$(nproc) O=out ARCH=arm64 \
+            CC=clang LD=ld.lld \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            KCFLAGS="-Wno-error" 2>&1 | tee build.log
+
+      - name: Upload kernel
+        uses: actions/upload-artifact@v4
         with:
           name: kernel-image
-          path: out/arch/arm64/boot/Image*
+          path: |
+            out/arch/arm64/boot/Image*
+            out/arch/arm64/boot/dts/**/*.dtb
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
