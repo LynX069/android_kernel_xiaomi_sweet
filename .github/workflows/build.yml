@@ -2,7 +2,7 @@ name: Build kernel
 on: workflow_dispatch
 
 env:
-  DEFCONFIG: sweet_defconfig
+  DEFCONFIG: sweet_user_defconfig
 
 jobs:
   build:
