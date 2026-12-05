@@ -10,7 +10,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 120
     defaults:
       run:
@@ -74,26 +74,27 @@ jobs:
           DEFCONFIG: ${{ steps.cfg.outputs.defconfig }}
         run: |
           set -o pipefail
-          # Proton's bin/ is NOT added to PATH on purpose: its old "ld" cannot
-          # read modern Ubuntu libc and breaks host tools such as fixdep.
-          TC="$HOME/clang/bin"
+          export PATH="$HOME/clang/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
           export KBUILD_BUILD_USER=builder
           export KBUILD_BUILD_HOST=github
 
+          # Toolchain self-test: shows the real error if clang cannot compile
+          echo 'int x;' > /tmp/t.c
+          clang --target=aarch64-linux-gnu -c /tmp/t.c -o /tmp/t.o && echo "clang self-test OK"
+
           MAKE_ARGS=(
             O=out
             ARCH=arm64
             "HOSTCC=gcc -fcommon"
-            "HOSTCXX=g++"
-            "CC=$TC/clang"
-            "LD=$TC/ld.lld"
-            "AR=$TC/llvm-ar"
-            "NM=$TC/llvm-nm"
-            "OBJCOPY=$TC/llvm-objcopy"
-            "OBJDUMP=$TC/llvm-objdump"
-            "STRIP=$TC/llvm-strip"
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
             CROSS_COMPILE=aarch64-linux-gnu-
             CROSS_COMPILE_ARM32=arm-linux-gnueabi-
             CLANG_TRIPLE=aarch64-linux-gnu-
