@@ -1,143 +1,149 @@
-
-name: Diagnose Sweet Kernel Build
+name: Build kernel (ReSukiSU)
 
 on:
   workflow_dispatch:
-
-env:
-  DEFCONFIG: sweet_user_defconfig
-  ARCH: arm64
-  CLANG_TRIPLE: aarch64-linux-gnu-
-  CROSS_COMPILE: aarch64-linux-gnu-
-  CROSS_COMPILE_ARM32: arm-linux-gnueabi-
+    inputs:
+      defconfig:
+        description: "Defconfig name, e.g. vendor/sweet_defconfig (leave 'auto' to detect)"
+        required: false
+        default: "auto"
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
 
     steps:
-      - name: Checkout kernel
+      - name: Checkout kernel source
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Install dependencies
+      - name: Install build tools
         run: |
           sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev zip cpio python3 lz4 xz-utils \
+            git curl make binutils gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
-          sudo apt-get install -y \
-            bc bison flex \
-            libssl-dev libelf-dev \
-            libncurses-dev \
-            cpio lz4 python3 \
-            curl git zip rsync \
-            clang-14 llvm-14 \
-            gcc-aarch64-linux-gnu \
-            gcc-arm-linux-gnueabi \
-            binutils-aarch64-linux-gnu \
-            binutils-arm-linux-gnueabi
-
-      - name: Verify compiler
+      - name: Download clang toolchain
         run: |
-          clang-14 --version
-          aarch64-linux-gnu-as --version
-          aarch64-linux-gnu-ld --version
+          git clone --depth=1 https://github.com/kdrag0n/proton-clang "$HOME/clang"
+          "$HOME/clang/bin/clang" --version | head -n1
 
-      - name: Integrate ReSukiSU
+      - name: Add ReSukiSU to the kernel source
         run: |
-          set -euo pipefail
+          curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash
 
-          curl -LSs \
-            https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh \
-            | bash
-
-      - name: Configure kernel
+      - name: Check that manual hooks are present
         run: |
-          set -euo pipefail
+          if grep -rIq "ksu_" fs/exec.c fs/open.c fs/read_write.c fs/stat.c 2>/dev/null; then
+            echo "Manual hooks found."
+          else
+            echo "::warning::No ReSukiSU hooks found in fs/*.c. The kernel will build, but root will NOT work until the manual hooks are added to the source."
+          fi
 
-          make O=out ARCH=arm64 \
-            CC=clang-14 \
-            CLANG_TRIPLE=$CLANG_TRIPLE \
-            CROSS_COMPILE=$CROSS_COMPILE \
-            CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
-            $DEFCONFIG
-
-          scripts/config --file out/.config \
-            --enable KSU \
-            --enable KSU_MANUAL_HOOK \
-            --disable KPROBES
-
-          make O=out ARCH=arm64 \
-            CC=clang-14 \
-            CLANG_TRIPLE=$CLANG_TRIPLE \
-            CROSS_COMPILE=$CROSS_COMPILE \
-            CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
-            olddefconfig
-
-          echo "Checking configuration..."
-
-          grep -E \
-            'CONFIG_(KSU|KSU_MANUAL_HOOK|CC_STACKPROTECTOR_STRONG)=' \
-            out/.config
-
-          grep -q '^CONFIG_CC_STACKPROTECTOR_STRONG=y$' out/.config
-
-      - name: Test stack protector independently
+      - name: Pick defconfig and enable ReSukiSU
+        id: cfg
+        env:
+          INPUT_DEFCONFIG: ${{ inputs.defconfig }}
         run: |
-          set -euo pipefail
+          echo "Defconfigs with 'sweet' in the name:"
+          find arch/arm64/configs -name '*sweet*' | sort
+          if [ -z "$INPUT_DEFCONFIG" ] || [ "$INPUT_DEFCONFIG" = "auto" ]; then
+            F=$(find arch/arm64/configs -name 'sweet*defconfig' | sort | head -n1)
+            D=${F#arch/arm64/configs/}
+          else
+            D="$INPUT_DEFCONFIG"
+          fi
+          if [ -z "$D" ] || [ ! -f "arch/arm64/configs/$D" ]; then
+            echo "::error::Defconfig not found. Run the workflow again and type the exact defconfig name."
+            exit 1
+          fi
+          echo "Using defconfig: $D"
+          echo "defconfig=$D" >> "$GITHUB_OUTPUT"
+          sed -i '/^CONFIG_LOCALVERSION=/d;/^CONFIG_KSU=/d;/^CONFIG_KSU_MANUAL_HOOK=/d' "arch/arm64/configs/$D"
+          printf '\n# ReSukiSU\nCONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\nCONFIG_LOCALVERSION="-ReSukiSU"\n' >> "arch/arm64/configs/$D"
 
-          printf 'int f(int x) { char a[32]; a[0] = x; return a[0]; }\n' \
-            | clang-14 \
-              --target=aarch64-linux-gnu \
-              -fstack-protector-strong \
-              -Werror \
-              -c -x c \
-              -o /tmp/stack-test.o -
-
-          echo "Standalone stack protector test passed."
-
-      - name: Expose hidden compiler errors
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          from pathlib import Path
-
-          path = Path("scripts/Kbuild.include")
-          content = path.read_text()
-
-          old = 'if ($(1)) >/dev/null 2>&1;'
-          new = 'if ($(1));'
-
-          if old not in content:
-              raise SystemExit(
-                  "Could not locate the expected compiler-test command."
-              )
-
-          path.write_text(content.replace(old, new, 1))
-
-          print("Compiler diagnostic output is now visible.")
-          PY
-
-      - name: Diagnose kernel compilation
-        shell: bash
+      - name: Build kernel
+        env:
+          DEFCONFIG: ${{ steps.cfg.outputs.defconfig }}
         run: |
           set -o pipefail
+          export PATH="$HOME/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export KBUILD_BUILD_USER=builder
+          export KBUILD_BUILD_HOST=github
 
-          make -j1 V=1 \
-            O=out \
-            ARCH=arm64 \
-            CC=clang-14 \
-            CLANG_TRIPLE=$CLANG_TRIPLE \
-            CROSS_COMPILE=$CROSS_COMPILE \
-            CROSS_COMPILE_ARM32=$CROSS_COMPILE_ARM32 \
-            KCFLAGS="-Wno-error" \
-            2>&1 | tee build.log
+          MAKE_ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CLANG_TRIPLE=aarch64-linux-gnu-"
 
-      - name: Upload diagnostic log
+          make $MAKE_ARGS "$DEFCONFIG" 2>&1 | tee build.log
+          make -j"$(nproc --all)" $MAKE_ARGS 2>&1 | tee -a build.log
+
+      - name: Package AnyKernel3 zip
+        run: |
+          BOOT=out/arch/arm64/boot
+          ls -la "$BOOT"
+          if [ ! -f "$BOOT/Image.gz-dtb" ]; then
+            echo "::error::Image.gz-dtb was not produced. See the file list above."
+            exit 1
+          fi
+
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
+          rm -rf ak3/.git ak3/.github ak3/README.md ak3/LICENSE
+          cp "$BOOT/Image.gz-dtb" ak3/Image.gz-dtb
+
+          cat > ak3/anykernel.sh <<'EOF'
+          ### AnyKernel3 script - kernel only, ramdisk untouched
+          properties() { '
+          kernel.string=Sweet ReSukiSU kernel
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=sweet
+          device.name2=sweetin
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
+          sed -i 's/^          //' ak3/anykernel.sh
+
+          cd ak3
+          zip -r9 "../Sweet-ReSukiSU-$(date +%Y%m%d-%H%M).zip" . -x "*.git*"
+
+      - name: Upload kernel zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-zip
+          path: Sweet-ReSukiSU-*.zip
+
+      - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: sweet-compiler-diagnostics
+          name: build-log
           path: build.log
-          if-no-files-found: warn
+          if-no-files-found: ignore
