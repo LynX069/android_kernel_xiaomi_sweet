@@ -177,7 +177,7 @@ replace_exact(
     "\tksu_handle_stat(&dfd, &filename, &flag);\n"
     "#endif\n"
     "\terror = vfs_fstatat(dfd, filename, &stat, flag);",
-    expected=2
+    expected=3
 )
 replace_exact(
     "fs/stat.c",
@@ -190,12 +190,25 @@ replace_exact(
 )
 replace_exact(
     "fs/stat.c",
-    "\tif (!error)\n\t\terror = cp_new_stat64(&stat, statbuf);\n\n\treturn error;",
-    "\tif (!error)\n\t\terror = cp_new_stat64(&stat, statbuf);\n"
+    "SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)\n"
+    "{\n"
+    "\tstruct kstat stat;\n"
+    "\tint error = vfs_fstat(fd, &stat);\n\n"
+    "\tif (!error)\n"
+    "\t\terror = cp_new_stat64(&stat, statbuf);\n\n"
+    "\treturn error;\n"
+    "}",
+    "SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)\n"
+    "{\n"
+    "\tstruct kstat stat;\n"
+    "\tint error = vfs_fstat(fd, &stat);\n\n"
+    "\tif (!error)\n"
+    "\t\terror = cp_new_stat64(&stat, statbuf);\n"
     "#ifdef CONFIG_KSU_MANUAL_HOOK\n"
     "\tksu_handle_fstat64_ret(&fd, &statbuf);\n"
     "#endif\n"
-    "\treturn error;"
+    "\treturn error;\n"
+    "}"
 )
 
 # fs/open.c: access control interception.
