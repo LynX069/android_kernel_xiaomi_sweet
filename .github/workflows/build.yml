@@ -172,7 +172,15 @@ jobs:
           )
 
           set -o pipefail
-          make -j"$(nproc --all)" "${MAKE_ARGS[@]}" Image.gz-dtb 2>&1 | tee build.log
+          echo "Runner resources:"
+          nproc
+          free -h
+          df -h .
+          # Do not use nproc --all on hosted runners: it can report host CPUs
+          # rather than the CPUs actually assigned to this runner.
+          JOBS=2
+          echo "Building with a safe parallelism limit: -j${JOBS}"
+          make -j"${JOBS}" "${MAKE_ARGS[@]}" Image.gz-dtb 2>&1 | tee build.log
 
           BOOT=out/arch/arm64/boot
           test -s "$BOOT/Image.gz-dtb" || {
