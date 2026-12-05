@@ -1,4 +1,4 @@
-name: Build kernel (ReSukiSU)
+name: Sweet Kernel - KernelSU v0.9.5
 
 on:
   push:
@@ -7,25 +7,52 @@ on:
   workflow_dispatch:
     inputs:
       defconfig:
-        description: "Sweet defconfig to use"
-        required: false
+        description: "Sweet defconfig path relative to arch/arm64/configs"
+        required: true
         default: "vendor/sweet_user_defconfig"
+
+permissions:
+  contents: read
 
 jobs:
   build:
+    name: Build Sweet 4.14.180 with KernelSU v0.9.5
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     defaults:
       run:
         shell: bash
+    env:
+      KERNELSU_TAG: v0.9.5
 
     steps:
-      - name: Checkout kernel source
+      - name: Checkout Sweet kernel source
         uses: actions/checkout@v4
         with:
+          ref: android-11.0
           fetch-depth: 1
 
-      - name: Install build tools
+      - name: Verify kernel source and version
+        run: |
+          set -euo pipefail
+          grep -q '^VERSION = 4$' Makefile
+          grep -q '^PATCHLEVEL = 14$' Makefile
+          grep -q '^SUBLEVEL = 180$' Makefile
+          echo "Verified Linux kernel version: $(make kernelversion)"
+          echo "Source: $GITHUB_REPOSITORY @ $(git rev-parse --short HEAD)"
+
+      - name: Add the MiCode Sweet data-kernel source
+        run: |
+          set -euo pipefail
+          mkdir -p vendor/qcom/opensource
+          git clone --depth=1 --single-branch --branch sweet-r-oss \
+            https://github.com/MiCode/vendor_qcom_opensource_data-kernel.git \
+            vendor/qcom/opensource/data-kernel
+          echo "MiCode data-kernel branch: sweet-r-oss"
+          git -C vendor/qcom/opensource/data-kernel log -1 --oneline
+          test -n "$(find vendor/qcom/opensource/data-kernel -type f -print -quit)"
+
+      - name: Install kernel build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -33,7 +60,7 @@ jobs:
             git curl make binutils gcc g++ \
             binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
-      - name: Download matching Android Clang and prepare cross tools
+      - name: Download Android 11 Clang and prepare cross toolchains
         run: |
           set -euo pipefail
           mkdir -p "$HOME/clang" "$HOME/aarch64-toolchain/bin" "$HOME/aarch64-toolchain/lib/gcc"
@@ -42,100 +69,97 @@ jobs:
             -o /tmp/clang-r377782c.tar.gz
           tar -xzf /tmp/clang-r377782c.tar.gz -C "$HOME/clang"
 
-          # This 4.14 OEM tree uses Clang with an external AArch64 assembler.
-          # Put aarch64-linux-gnu tools under one prefix so Kbuild's
-          # --prefix/--gcc-toolchain detection resolves the correct binaries.
           for tool in /usr/bin/aarch64-linux-gnu-*; do
             [ -x "$tool" ] || continue
-            ln -sf "$tool" "$HOME/aarch64-toolchain/bin/${tool##*/}"
+            ln -sf "$tool" "$HOME/aarch64-toolchain/bin/\${tool##*/}"
           done
-          test -x "$HOME/aarch64-toolchain/bin/aarch64-linux-gnu-elfedit"
-          ln -sf "$HOME/aarch64-toolchain/bin/aarch64-linux-gnu-as" "$HOME/aarch64-toolchain/bin/as"
-          ln -sf "$HOME/aarch64-toolchain/bin/aarch64-linux-gnu-ld" "$HOME/aarch64-toolchain/bin/ld"
+          test -x "$HOME/aarch64-toolchain/bin/aarch64-linux-gnu-as"
+          test -x "$HOME/aarch64-toolchain/bin/aarch64-linux-gnu-gcc"
           ln -s /usr/lib/gcc-cross/aarch64-linux-gnu "$HOME/aarch64-toolchain/lib/gcc/aarch64-linux-gnu"
           ln -s /usr/aarch64-linux-gnu "$HOME/aarch64-toolchain/aarch64-linux-gnu"
 
-          "$HOME/clang/bin/clang" --version | head -n1
-          "$HOME/aarch64-toolchain/bin/as" --version | head -n1
-          "$HOME/aarch64-toolchain/bin/aarch64-linux-gnu-gcc" --version | head -n1
+          "$HOME/clang/bin/clang" --version | head -n 1
+          "$HOME/aarch64-toolchain/bin/aarch64-linux-gnu-as" --version | head -n 1
+          # Keep the host assembler first: do not create generic "as"/"ld"
+          # aliases in the cross-toolchain directory.
+          command -v as
+          as --version | head -n 1
 
-      - name: Add ReSukiSU to the kernel source
+      - name: Integrate original KernelSU v0.9.5
         run: |
-          curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash
+          set -euo pipefail
+          curl -fLSs \
+            "https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh" \
+            -o /tmp/kernelsu-setup.sh
+          bash /tmp/kernelsu-setup.sh "$KERNELSU_TAG"
+          test -L drivers/kernelsu
+          test -f drivers/kernelsu/Kconfig
+          KSU_VERSION="$(git -C KernelSU describe --tags --exact-match)"
+          echo "Integrated KernelSU version: $KSU_VERSION"
+          test "$KSU_VERSION" = "$KERNELSU_TAG"
 
-      - name: Apply and verify ReSukiSU manual hooks
+      - name: Select Sweet defconfig
+        id: config
+        env:
+          INPUT_DEFCONFIG: \${{ inputs.defconfig }}
         run: |
-          python3 .github/scripts/apply-resukisu-hooks.py
-          for symbol in ksu_handle_execveat ksu_handle_stat ksu_handle_newfstat_ret ksu_handle_fstat64_ret ksu_handle_faccessat ksu_handle_sys_reboot; do
-            grep -Rqs "$symbol" fs/exec.c fs/stat.c fs/open.c kernel/reboot.c || {
-              echo "::error::Required ReSukiSU hook missing: $symbol"
+          set -euo pipefail
+          DEFCONFIG="\${INPUT_DEFCONFIG:-vendor/sweet_user_defconfig}"
+          if [ "$DEFCONFIG" = "auto" ]; then
+            DEFCONFIG="vendor/sweet_user_defconfig"
+          fi
+          if [ ! -f "arch/arm64/configs/$DEFCONFIG" ]; then
+            echo "::error::Missing defconfig: arch/arm64/configs/$DEFCONFIG"
+            echo "Available Sweet defconfigs:"
+            find arch/arm64/configs -type f -iname '*sweet*defconfig' -print | sort
+            exit 1
+          fi
+          echo "Using defconfig: $DEFCONFIG"
+          echo "defconfig=$DEFCONFIG" >> "$GITHUB_OUTPUT"
+
+      - name: Configure kernel for KernelSU
+        env:
+          DEFCONFIG: \${{ steps.config.outputs.defconfig }}
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make O=out ARCH=arm64 "$DEFCONFIG"
+
+          scripts/config --file out/.config \
+            --enable KSU \
+            --enable KPROBES \
+            --enable HAVE_KPROBES \
+            --enable KPROBE_EVENTS \
+            --enable KALLSYMS \
+            --enable KALLSYMS_ALL \
+            --enable MODULES
+
+          make O=out ARCH=arm64 olddefconfig
+
+          for symbol in KSU KPROBES HAVE_KPROBES KPROBE_EVENTS KALLSYMS KALLSYMS_ALL MODULES; do
+            grep -q "^CONFIG_\${symbol}=y$" out/.config || {
+              echo "::error::Required option CONFIG_\${symbol} was not retained by olddefconfig"
               exit 1
             }
           done
+          echo "KernelSU and kprobe configuration verified."
+          grep -E '^(CONFIG_(KSU|KPROBES|HAVE_KPROBES|KPROBE_EVENTS|KALLSYMS|KALLSYMS_ALL|MODULES))=' out/.config
 
-      - name: Pick defconfig and enable ReSukiSU
-        id: cfg
-        env:
-          INPUT_DEFCONFIG: ${{ inputs.defconfig }}
+      - name: Build Image.gz-dtb
         run: |
-          echo "Defconfigs with 'sweet' in the name:"
-          find arch/arm64/configs -name '*sweet*' | sort
-          if [ -z "$INPUT_DEFCONFIG" ] || [ "$INPUT_DEFCONFIG" = "auto" ]; then
-            F=arch/arm64/configs/vendor/sweet_user_defconfig
-            if [ ! -f "$F" ]; then
-              F=$(find arch/arm64/configs -name 'sweet*defconfig' | sort | head -n1)
-            fi
-            D=${F#arch/arm64/configs/}
-          else
-            D="$INPUT_DEFCONFIG"
-          fi
-          if [ -z "$D" ] || [ ! -f "arch/arm64/configs/$D" ]; then
-            echo "::error::Defconfig not found. Run the workflow again and type the exact defconfig name."
-            exit 1
-          fi
-          echo "Using defconfig: $D"
-          echo "defconfig=$D" >> "$GITHUB_OUTPUT"
-          sed -i '/^CONFIG_LOCALVERSION=/d;/^CONFIG_KSU=/d;/^CONFIG_KSU_MANUAL_HOOK=/d' "arch/arm64/configs/$D"
-          printf '\n# ReSukiSU\nCONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\nCONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y\nCONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y\nCONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y\nCONFIG_KALLSYMS_ALL=y\nCONFIG_LOCALVERSION="-ReSukiSU"\n' >> "arch/arm64/configs/$D"
-
-      - name: Build kernel
-        env:
-          DEFCONFIG: ${{ steps.cfg.outputs.defconfig }}
-        run: |
-          set -o pipefail
-          export PATH="$HOME/clang/bin:$PATH"
+          set -euo pipefail
           export ARCH=arm64
           export SUBARCH=arm64
-          export KBUILD_BUILD_USER=builder
-          export KBUILD_BUILD_HOST=github
+          export KBUILD_BUILD_USER=github-actions
+          export KBUILD_BUILD_HOST=sweet-kernel-ci
+          export PATH="$HOME/clang/bin:$HOME/aarch64-toolchain/bin:$PATH"
 
-          # Toolchain self-test: shows the real error if clang cannot compile
-          echo 'int x;' > /tmp/t.c
-          clang --target=aarch64-linux-gnu -c /tmp/t.c -o /tmp/t.o && echo "clang self-test OK"
-
-          # Wrapper around clang: the kernel hides clang's own error messages,
-          # so this records them in /tmp/clang-fail.log for diagnosis.
-          mkdir -p "$HOME/wrap"
-          cat > "$HOME/wrap/clang" <<'WRAP'
-          #!/bin/bash
-          err=$(mktemp)
-          "$HOME/clang/bin/clang" "$@" 2>"$err"
-          rc=$?
-          cat "$err" >&2
-          if [ $rc -ne 0 ]; then
-            { echo "=== clang failed (exit $rc): clang $*"; cat "$err"; echo; } >> /tmp/clang-fail.log
-          fi
-          rm -f "$err"
-          exit $rc
-          WRAP
-          chmod +x "$HOME/wrap/clang"
-
-          export PATH="$HOME/aarch64-toolchain/bin:$HOME/clang/bin:$PATH"
           MAKE_ARGS=(
             O=out
             ARCH=arm64
             "HOSTCC=gcc -fcommon"
-            "CC=$HOME/wrap/clang"
+            CC=clang
             LD=ld.lld
             AR=llvm-ar
             NM=llvm-nm
@@ -147,55 +171,30 @@ jobs:
             CLANG_TRIPLE=aarch64-linux-gnu-
           )
 
-          make "${MAKE_ARGS[@]}" "$DEFCONFIG" 2>&1 | tee build.log
-          scripts/config --file out/.config \
-            --enable KSU \
-            --enable KSU_MANUAL_HOOK \
-            --enable KSU_MANUAL_HOOK_AUTO_SETUID_HOOK \
-            --enable KSU_MANUAL_HOOK_AUTO_INITRC_HOOK \
-            --enable KSU_MANUAL_HOOK_AUTO_INPUT_HOOK \
-            --enable KALLSYMS_ALL
-          make "${MAKE_ARGS[@]}" olddefconfig 2>&1 | tee -a build.log
+          set -o pipefail
+          make -j"$(nproc --all)" "\${MAKE_ARGS[@]}" Image.gz-dtb 2>&1 | tee build.log
 
-          for symbol in KSU KSU_MANUAL_HOOK KSU_MANUAL_HOOK_AUTO_SETUID_HOOK KSU_MANUAL_HOOK_AUTO_INITRC_HOOK KSU_MANUAL_HOOK_AUTO_INPUT_HOOK KALLSYMS_ALL; do
-            grep -q "^CONFIG_${symbol}=y$" out/.config || {
-              echo "::error::Required kernel option CONFIG_${symbol} is not enabled"
-              exit 1
-            }
-          done
-
-          make -j"$(nproc --all)" "${MAKE_ARGS[@]}" 2>&1 | tee -a build.log
-
-      - name: Show compiler errors (only if the build failed)
-        if: failure()
-        run: |
-          if [ -f /tmp/clang-fail.log ]; then
-            cp /tmp/clang-fail.log clang-fail.log
-            echo "##### Errors for the failing checks #####"
-            grep -n -A14 -m2 -e "fstack-protector-strong" -e "x assembler" clang-fail.log || true
-            echo "##### First 40 lines of clang-fail.log #####"
-            head -n 40 clang-fail.log
-          else
-            echo "No clang errors were recorded."
-          fi
-
-      - name: Package AnyKernel3 zip
-        run: |
           BOOT=out/arch/arm64/boot
-          ls -la "$BOOT"
-          if [ ! -f "$BOOT/Image.gz-dtb" ]; then
-            echo "::error::Image.gz-dtb was not produced. See the file list above."
+          test -s "$BOOT/Image.gz-dtb" || {
+            echo "::error::Image.gz-dtb was not generated"
+            find "$BOOT" -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
             exit 1
-          fi
+          }
+          echo "Kernel image built:"
+          ls -lh "$BOOT/Image.gz-dtb"
 
+      - name: Package AnyKernel3 flashable ZIP
+        run: |
+          set -euo pipefail
+          BOOT=out/arch/arm64/boot
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3 ak3
           rm -rf ak3/.git ak3/.github ak3/README.md ak3/LICENSE
           cp "$BOOT/Image.gz-dtb" ak3/Image.gz-dtb
 
           cat > ak3/anykernel.sh <<'EOF'
-          ### AnyKernel3 script - kernel only, ramdisk untouched
+          ### AnyKernel3 script - kernel image only; existing ramdisk is preserved
           properties() { '
-          kernel.string=Sweet ReSukiSU kernel
+          kernel.string=Sweet 4.14.180 KernelSU v0.9.5
           do.devicecheck=1
           do.modules=0
           do.systemless=0
@@ -222,21 +221,25 @@ jobs:
           flash_boot;
           EOF
 
-          cd ak3
-          zip -r9 "../Sweet-ReSukiSU-$(date +%Y%m%d-%H%M).zip" . -x "*.git*"
+          ZIP_NAME="Sweet-KernelSU-v0.9.5-$GITHUB_RUN_NUMBER.zip"
+          (cd ak3 && zip -r9 "../$ZIP_NAME" . -x "*.git*")
+          ls -lh "$ZIP_NAME"
 
-      - name: Upload kernel zip
+      - name: Upload flashable kernel ZIP
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-zip
-          path: Sweet-ReSukiSU-*.zip
+          name: Sweet-KernelSU-v0.9.5
+          path: Sweet-KernelSU-v0.9.5-*.zip
+          if-no-files-found: error
+          compression-level: 0
 
-      - name: Upload build log
+      - name: Upload diagnostic logs and kernel config
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
+          name: Sweet-KernelSU-build-diagnostics
           path: |
             build.log
-            clang-fail.log
+            out/.config
           if-no-files-found: ignore
+          compression-level: 6
