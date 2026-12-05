@@ -11,7 +11,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -27,7 +27,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev zip cpio python3 lz4 xz-utils \
-            git curl make binutils gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+            git curl make binutils gcc g++ \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
 
       - name: Download clang toolchain
         run: |
@@ -73,19 +74,33 @@ jobs:
           DEFCONFIG: ${{ steps.cfg.outputs.defconfig }}
         run: |
           set -o pipefail
-          export PATH="$HOME/clang/bin:$PATH"
+          # Proton's bin/ is NOT added to PATH on purpose: its old "ld" cannot
+          # read modern Ubuntu libc and breaks host tools such as fixdep.
+          TC="$HOME/clang/bin"
           export ARCH=arm64
           export SUBARCH=arm64
           export KBUILD_BUILD_USER=builder
           export KBUILD_BUILD_HOST=github
 
-          MAKE_ARGS="O=out ARCH=arm64 CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
-            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
-            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            CLANG_TRIPLE=aarch64-linux-gnu-"
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            "HOSTCC=gcc -fcommon"
+            "HOSTCXX=g++"
+            "CC=$TC/clang"
+            "LD=$TC/ld.lld"
+            "AR=$TC/llvm-ar"
+            "NM=$TC/llvm-nm"
+            "OBJCOPY=$TC/llvm-objcopy"
+            "OBJDUMP=$TC/llvm-objdump"
+            "STRIP=$TC/llvm-strip"
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CLANG_TRIPLE=aarch64-linux-gnu-
+          )
 
-          make $MAKE_ARGS "$DEFCONFIG" 2>&1 | tee build.log
-          make -j"$(nproc --all)" $MAKE_ARGS 2>&1 | tee -a build.log
+          make "${MAKE_ARGS[@]}" "$DEFCONFIG" 2>&1 | tee build.log
+          make -j"$(nproc --all)" "${MAKE_ARGS[@]}" 2>&1 | tee -a build.log
 
       - name: Package AnyKernel3 zip
         run: |
@@ -119,7 +134,7 @@ jobs:
           supported.vendorpatchlevels=
           '; }
 
-          BLOCK=boot;
+          BLOCK=/dev/block/bootdevice/by-name/boot;
           IS_SLOT_DEVICE=0;
           RAMDISK_COMPRESSION=auto;
           PATCH_VBMETA_FLAG=auto;
@@ -129,7 +144,6 @@ jobs:
           split_boot;
           flash_boot;
           EOF
-          sed -i 's/^          //' ak3/anykernel.sh
 
           cd ak3
           zip -r9 "../Sweet-ReSukiSU-$(date +%Y%m%d-%H%M).zip" . -x "*.git*"
