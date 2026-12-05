@@ -1,70 +1,124 @@
+
 name: Build kernel
-on: workflow_dispatch
+
+on:
+  workflow_dispatch:
 
 env:
   DEFCONFIG: sweet_user_defconfig
+  ARCH: arm64
+  CROSS_COMPILE: aarch64-linux-gnu-
+  CROSS_COMPILE_ARM32: arm-linux-gnueabi-
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout kernel
+        uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Install tools
+      - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev \
-            libncurses-dev cpio lz4 python3 curl git zip \
-            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
-            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
-          sudo ln -sf /lib/x86_64-linux-gnu/libtinfo.so.6 /lib/x86_64-linux-gnu/libtinfo.so.5
-          sudo ln -sf /lib/x86_64-linux-gnu/libncurses.so.6 /lib/x86_64-linux-gnu/libncurses.so.5
 
-      - name: Get compiler
-        run: git clone --depth=1 https://github.com/kdrag0n/proton-clang $HOME/clang
+          sudo apt-get install -y \
+            bc \
+            bison \
+            flex \
+            libssl-dev \
+            libelf-dev \
+            libncurses-dev \
+            cpio \
+            lz4 \
+            python3 \
+            curl \
+            git \
+            zip \
+            rsync \
+            clang-14 \
+            llvm-14 \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu \
+            binutils-arm-linux-gnueabi
+
+      - name: Verify compiler
+        run: |
+          clang-14 --version
+          aarch64-linux-gnu-gcc --version
+          aarch64-linux-gnu-ld --version
 
       - name: Add ReSukiSU
+        shell: bash
         run: |
-          curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash
+          set -euo pipefail
 
-      - name: Configure
+          curl -LSs \
+            "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" \
+            | bash
+
+      - name: Configure kernel
+        shell: bash
         run: |
-          export PATH=$HOME/clang/bin:$PATH
-          make O=out ARCH=arm64 CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            $DEFCONFIG
-          printf "CONFIG_KSU=y\nCONFIG_KSU_MANUAL_HOOK=y\n# CONFIG_KPROBES is not set\n" >> out/.config
-          make O=out ARCH=arm64 CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+          set -euo pipefail
+
+          make O=out \
+            ARCH="$ARCH" \
+            CC=clang-14 \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            CROSS_COMPILE_ARM32="$CROSS_COMPILE_ARM32" \
+            "$DEFCONFIG"
+
+          scripts/config --file out/.config \
+            --enable KSU \
+            --enable KSU_MANUAL_HOOK \
+            --disable KPROBES
+
+          make O=out \
+            ARCH="$ARCH" \
+            CC=clang-14 \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            CROSS_COMPILE_ARM32="$CROSS_COMPILE_ARM32" \
             olddefconfig
 
-      - name: Build
+          echo "Checking ReSukiSU configuration..."
+
+          grep -E 'CONFIG_(KSU|KSU_MANUAL_HOOK|CC_STACKPROTECTOR_STRONG)' out/.config
+
+          grep -q '^CONFIG_KSU=y$' out/.config
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y$' out/.config
+
+      - name: Build kernel
+        shell: bash
         run: |
-          set -o pipefail
-          export PATH=$HOME/clang/bin:$PATH
-          make -j$(nproc) O=out ARCH=arm64 CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            KCFLAGS="-Wno-error" 2>&1 | tee build.log
+          set -euo pipefail
+
+          make -j"$(nproc)" \
+            O=out \
+            ARCH="$ARCH" \
+            CC=clang-14 \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            CROSS_COMPILE_ARM32="$CROSS_COMPILE_ARM32" \
+            KCFLAGS="-Wno-error" \
+            2>&1 | tee build.log
 
       - name: Upload kernel
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-image
+          name: sweet-4.14.180-ReSukiSU
           path: |
             out/arch/arm64/boot/Image*
             out/arch/arm64/boot/dts/**/*.dtb
+          if-no-files-found: error
 
       - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
+          name: sweet-build-log
           path: build.log
+          if-no-files-found: warn
