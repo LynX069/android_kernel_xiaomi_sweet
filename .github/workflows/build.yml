@@ -84,11 +84,28 @@ jobs:
           echo 'int x;' > /tmp/t.c
           clang --target=aarch64-linux-gnu -c /tmp/t.c -o /tmp/t.o && echo "clang self-test OK"
 
+          # Wrapper around clang: the kernel hides clang's own error messages,
+          # so this records them in /tmp/clang-fail.log for diagnosis.
+          mkdir -p "$HOME/wrap"
+          cat > "$HOME/wrap/clang" <<'WRAP'
+          #!/bin/bash
+          err=$(mktemp)
+          "$HOME/clang/bin/clang" "$@" 2>"$err"
+          rc=$?
+          cat "$err" >&2
+          if [ $rc -ne 0 ]; then
+            { echo "=== clang failed (exit $rc): clang $*"; cat "$err"; echo; } >> /tmp/clang-fail.log
+          fi
+          rm -f "$err"
+          exit $rc
+          WRAP
+          chmod +x "$HOME/wrap/clang"
+
           MAKE_ARGS=(
             O=out
             ARCH=arm64
             "HOSTCC=gcc -fcommon"
-            CC=clang
+            "CC=$HOME/wrap/clang"
             LD=ld.lld
             AR=llvm-ar
             NM=llvm-nm
@@ -102,6 +119,19 @@ jobs:
 
           make "${MAKE_ARGS[@]}" "$DEFCONFIG" 2>&1 | tee build.log
           make -j"$(nproc --all)" "${MAKE_ARGS[@]}" 2>&1 | tee -a build.log
+
+      - name: Show compiler errors (only if the build failed)
+        if: failure()
+        run: |
+          if [ -f /tmp/clang-fail.log ]; then
+            cp /tmp/clang-fail.log clang-fail.log
+            echo "##### Errors for the failing checks #####"
+            grep -n -A14 -m2 -e "fstack-protector-strong" -e "x assembler" clang-fail.log || true
+            echo "##### First 40 lines of clang-fail.log #####"
+            head -n 40 clang-fail.log
+          else
+            echo "No clang errors were recorded."
+          fi
 
       - name: Package AnyKernel3 zip
         run: |
@@ -160,5 +190,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: build.log
+          path: |
+            build.log
+            clang-fail.log
           if-no-files-found: ignore
